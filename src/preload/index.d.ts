@@ -31,6 +31,14 @@ import {
   GroupReportRenderSnapshotExportRequest
 } from '../shared/group-report'
 import type {
+  ReportEngineGenerateRequest,
+  ReportEngineGenerateResult,
+  ReportEngineProgressEvent,
+  ReportGenerationConfig,
+  ReportPreset,
+  ReportUserConfigStoreData
+} from '../shared/report-v2'
+import type {
   InstalledReportTemplate,
   ReportTemplateOperationResult
 } from '../shared/report-template-package'
@@ -66,12 +74,17 @@ import type {
 } from '../shared/image-decryption'
 import type { ImageDebugInfoRequest, ImageDebugInfoResult } from '../shared/image-debug-info'
 import type {
+  AutoDownloadOriginalImageScope,
+  AutoDownloadOriginalImageStatus,
   DownloadOriginalImageRequest,
   DownloadOriginalImageResult,
   DownloadVideoRequest,
   DownloadVideoResult,
   ImageMessageXmlRequest,
-  ImageMessageXmlResult
+  ImageMessageXmlResult,
+  OriginalImageDownloadedEvent,
+  SetAutoDownloadOriginalImageResult,
+  VideoDownloadedEvent
 } from '../shared/image-message-xml'
 import type {
   AIChatRequestOptions,
@@ -158,6 +171,12 @@ import type {
   AppUpdateState
 } from '../shared/app-update'
 import type { CacheClearScope, CacheSummary } from '../shared/cache'
+import type {
+  IndexStorageActionResult,
+  IndexStoragePrepareOutcome,
+  IndexStorageSelectDirectoryResult,
+  IndexStorageSummary
+} from '../shared/index-storage'
 import type { ExportRequest, ExportJobProgress, ExportResult } from '../shared/export'
 import type {
   VoiceBatchPreflight,
@@ -282,6 +301,17 @@ declare global {
       getCacheSummary: () => Promise<CacheSummary>
       clearCache: (scope: CacheClearScope) => Promise<CacheSummary>
       openKnowledgeDirectory: () => Promise<{ success: boolean; error?: string }>
+      getIndexStorageSummary: () => Promise<IndexStorageSummary>
+      chooseIndexStorageDirectory: () => Promise<IndexStorageSelectDirectoryResult>
+      prepareIndexStorageMigration: (
+        parentDirectory: string
+      ) => Promise<IndexStoragePrepareOutcome>
+      prepareIndexStorageRestoreDefault: () => Promise<IndexStoragePrepareOutcome>
+      discardIndexStoragePlan: () => Promise<IndexStorageActionResult>
+      restartForIndexStorageMigration: () => Promise<IndexStorageActionResult>
+      cleanupIndexStorageSource: () => Promise<IndexStorageActionResult>
+      rebindIndexStorage: () => Promise<IndexStorageActionResult>
+      openIndexStorageDirectory: () => Promise<IndexStorageActionResult>
       initDb: (key: string, accountRoot: string) => Promise<boolean | DatabaseInitResult>
       discoverAccounts: (inputPath: string) => Promise<AccountDiscoveryResult>
       getBootstrapCache: () => Promise<{
@@ -521,6 +551,18 @@ declare global {
       downloadOriginalImage: (
         request: DownloadOriginalImageRequest
       ) => Promise<DownloadOriginalImageResult>
+      getAutoDownloadOriginalImageStatus: () => Promise<AutoDownloadOriginalImageStatus>
+      setAutoDownloadOriginalImage: (
+        enabled: boolean
+      ) => Promise<SetAutoDownloadOriginalImageResult>
+      setAutoDownloadVideo: (enabled: boolean) => Promise<SetAutoDownloadOriginalImageResult>
+      setAutoDownloadOriginalImageScope: (
+        scope: AutoDownloadOriginalImageScope
+      ) => Promise<SetAutoDownloadOriginalImageResult>
+      onOriginalImageDownloaded: (
+        callback: (event: OriginalImageDownloadedEvent) => void
+      ) => () => void
+      onVideoDownloaded: (callback: (event: VideoDownloadedEvent) => void) => () => void
       downloadVideo: (request: DownloadVideoRequest) => Promise<DownloadVideoResult>
       getVideo: (
         hashes: string[],
@@ -548,6 +590,59 @@ declare global {
       revealExport: (path: string) => Promise<{ success: boolean; error?: string }>
       onExportProgress: (callback: (progress: ExportJobProgress) => void) => () => void
       exportGroupReport: (request: GroupReportExportRequest) => Promise<GroupReportExportResult>
+      generateReportViaEngine?: (
+        request: ReportEngineGenerateRequest
+      ) => Promise<ReportEngineGenerateResult>
+      cancelReportGeneration?: (runId: string) => Promise<{ success: boolean; cancelled: boolean }>
+      exportReportV2?: (payload: {
+        document: import('../shared/report-v2').ReportDocumentV2
+        themeId?: import('../shared/report-v2').ReportV2ThemeId
+        showRepoUrlInFooter?: boolean
+      }) => Promise<GroupReportExportResult>
+      switchGeneratedReportThemeV2?: (payload: {
+        reportId: string
+        themeId: import('../shared/report-v2').ReportV2ThemeId
+        showRepoUrlInFooter?: boolean
+      }) => Promise<UpdateGeneratedReportTemplateResult>
+      onReportGenerationProgress?: (
+        callback: (progress: ReportEngineProgressEvent) => void
+      ) => () => void
+      getReportConfigStore?: () => Promise<{
+        success: boolean
+        data?: ReportUserConfigStoreData
+        error?: string
+      }>
+      saveLastUsedReportConfig?: (config: Partial<ReportGenerationConfig>) => Promise<{
+        success: boolean
+        data?: ReportUserConfigStoreData
+        error?: string
+      }>
+      saveReportPreset?: (input: {
+        id?: string
+        name: string
+        description?: string
+        config: Partial<ReportGenerationConfig>
+      }) => Promise<{
+        success: boolean
+        data?: ReportUserConfigStoreData
+        preset?: ReportPreset
+        error?: string
+      }>
+      deleteReportPreset?: (presetId: string) => Promise<{
+        success: boolean
+        data?: ReportUserConfigStoreData
+        error?: string
+      }>
+      setReportGroupBinding?: (input: {
+        groupId: string
+        groupName?: string
+        presetId?: string | null
+        config?: Partial<ReportGenerationConfig> | null
+      }) => Promise<{
+        success: boolean
+        data?: ReportUserConfigStoreData
+        error?: string
+      }>
       exportGroupReportSnapshot: (
         request: GroupReportRenderSnapshotExportRequest
       ) => Promise<GroupReportExportResult>
@@ -630,6 +725,7 @@ declare global {
           ttsSelectedVoiceId: string
           ttsModel: import('../shared/text-to-speech').TextToSpeechModel
           windowsWechatPort: string
+          autoDownloadOriginalImage?: boolean
           reportImagePostfixText: string
           imageXorKey: string
           imageAesKey: string
@@ -672,6 +768,7 @@ declare global {
           ttsSelectedVoiceId: string
           ttsModel: import('../shared/text-to-speech').TextToSpeechModel
           windowsWechatPort: string
+          autoDownloadOriginalImage?: boolean
           reportImagePostfixText: string
           imageXorKey: string
           imageAesKey: string
@@ -697,6 +794,7 @@ declare global {
           ttsSelectedVoiceId: string
           ttsModel: import('../shared/text-to-speech').TextToSpeechModel
           windowsWechatPort: string
+          autoDownloadOriginalImage?: boolean
           reportImagePostfixText: string
           imageXorKey: string
           imageAesKey: string
@@ -718,6 +816,7 @@ declare global {
           showStartupProgress: boolean
           closeAction: 'ask' | 'tray' | 'quit'
           windowsWechatPort: string
+          autoDownloadOriginalImage?: boolean
           imageXorKey: string
           imageAesKey: string
         }

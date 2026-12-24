@@ -43,12 +43,14 @@ Token 由应用生成并保存在本机，**不接受用环境变量覆盖**：A
 | GET    | `/api/v1/chatlog`                                               | 指定会话的聊天记录                     | 必填 `talker`；可选 `time` 或 `startTime`/`endTime`             |
 | GET    | `/api/v1/media/{mediaId}`                                       | 获取图片消息的二进制资源               | 原样使用 `/chatlog` 返回的 `media.url`，不要用消息 `id` 拼接    |
 | GET    | `/api/v1/group_snapshot`                                        | 群成员快照                             | 必填 `md5`                                                      |
+| GET    | `/api/v1/events/messages`                                       | 实时消息 SSE 订阅                      | 可选 `conversation_id` / `conversation_ids`、`backfill`         |
+| GET    | `/api/v1/agent-tasks`                                           | WorkBuddy 任务与回复记录               | 可选 `limit`（1-100，默认 20）                                  |
 | GET    | `/api/v1/resolve`                                               | 将昵称、wxid 或 md5 解析为会话         | 必填 `q`                                                        |
 | POST   | `/api/v1/report`                                                | 将结构化日报渲染为 HTML 与 PNG         | `GroupReportExportRequest` JSON                                 |
 | GET    | `/api/v1/agent/status`                                          | Agent Hub、连接器和数据库状态          | 无                                                              |
 | POST   | `/api/v1/agent/group-report`                                    | 读取群聊并生成总结图片                 | `{ "group": "群名或标识", "range": "today\|yesterday\|7days" }` |
 | POST   | `/api/v1/agent/send`                                            | 通过已连接机器人测试发送文字或本地图片 | `{ "to": "接收者", "text": "...", "media_url": "..." }`         |
-| POST   | `/api/v1/wechat/send`                                           | 用本机微信账号把消息发给别人           | `{ "to": "wxid 或 filehelper", "type": "text\|image\|voice", "text": "..." }` |
+| POST   | `/api/v1/wechat/send`                                           | 用本机微信账号把消息发给别人           | `{ "to": "wxid 或 filehelper", "type": "text\|image\|voice\|video\|file\|music", ... }` |
 | GET    | `/api/v1/wechat-personal/send-capability`                       | 个人微信发送能力状态                   | 无                                                              |
 | GET    | `/api/v1/scheduled-reports`                                     | 定时日报任务列表                       | 无                                                              |
 | POST   | `/api/v1/scheduled-reports`                                     | 创建定时日报任务                       | `ScheduledReportApiCreateRequest` JSON                          |
@@ -77,6 +79,36 @@ Token 由应用生成并保存在本机，**不接受用环境变量覆盖**：A
 
 `/api/v1/query/*` 是一组结构化的 Query 端点，见下方[LLM-friendly Query Tool API](#llm-friendly-query-tool-api)。
 
+## 实时消息订阅（SSE）
+
+`GET /api/v1/events/messages` 使用 Server-Sent Events（SSE）订阅 TraceMemo 已监听到的新消息。它是本机事件流，不是公网 webhook，也不会触发自动化、调用 AI 或发送微信消息。请求需要 `Authorization: Bearer <TOKEN>`；未带 Token 返回 `401`，事件服务尚未就绪时返回 `503`。
+
+```bash
+curl -N \\
+  -H "Authorization: Bearer $TRACEMEMO_API_TOKEN" \\
+  -H "Accept: text/event-stream" \\
+  "http://127.0.0.1:6131/api/v1/events/messages?conversation_id=<conversation-md5>"
+```
+
+过滤参数可重复传入 `conversation_id`，或传入逗号分隔的 `conversation_ids`；值必须是会话 md5，最多 20 个。省略过滤参数表示订阅所有会话。`backfill=0` 可关闭数据库回补，默认开启。
+
+连接建立后先收到 `status`，之后可能收到以下事件：
+
+| SSE event | 内容 |
+| --- | --- |
+| `status` | 数据库、监听器、微信进程状态及订阅范围。`database` 表示 TraceMemo 数据库句柄是否可用，不代表微信进程状态。 |
+| `message` | 一条消息及 `messageRef`；`origin` 为 `live`、`replay` 或 `db_backfill`。`timestamp` 是 Unix 秒。 |
+| `gap` | 客户端游标不在可重放缓冲区时报告，原因包括 `buffer_overflow`、`invalid_cursor`、`cursor_from_previous_process`。 |
+| `backfill` | 数据库回补完成后的完整性报告；检查 `complete` 和 `truncated`，不要把部分回补当成完整结果。 |
+
+服务端发送 `retry: 3000`，并默认每 15 秒发送一条 SSE 注释作为心跳。客户端断线后应重新连接，并通过标准 `Last-Event-ID` 请求头带回最后一条 `message` 的 SSE `id`；也可使用 `last_event_id` 查询参数。如果游标仍在当前进程的缓冲区内，服务端会发 `origin=replay` 的事件；超出缓冲范围时先发 `gap`，再按条件尝试数据库回补。
+
+该 id 是**进程内单调序号**，不是跨进程持久游标。`cursor_from_previous_process` 只在请求序号大于当前进程已分配的最大序号时报告；新进程的序号增长到相同范围后，旧游标不一定能被明确识别。因此客户端不能依赖该原因判断是否重启，也不能把 SSE 当成跨进程可靠恢复机制；需要完整性时，应处理 `gap` / `backfill` 报告，并通过历史查询核对消息。
+
+数据库回补只对显式指定的会话进行，默认时间窗最多 300 秒、每个会话最多 100 条、最多 20 个会话。未指定会话、数据库不可用、回补被关闭或读取失败时，`gap` / `backfill` 会说明未补齐或被截断；客户端应据此决定是否另行查询历史。全会话订阅不做数据库回补，因此 SSE 不能作为无条件不丢消息的持久队列。
+
+消息只经应用既有的 `MessageListenerService` 分发；SSE 与 Automation 是并列消费者。断线、监听未就绪、会话无法映射或回补边界都可能造成缺口，使用方应保留游标、处理 `gap`，并在需要完整性时主动核对历史。
+
 ## 发送消息 API
 
 两个发送端点走**完全不同的通道**，用途也不同，不要混用。
@@ -87,7 +119,7 @@ Token 由应用生成并保存在本机，**不接受用环境变量覆盖**：A
 | 身份 | 你本人当前登录的微信账号 | 已扫码接入的机器人 |
 | 用途 | **以你的身份把消息发给别人**（好友 / 群 / 文件传输助手） | **机器人给自己发通知**（测试连通性） |
 | 前置条件 | 本机微信已启动，发送能力为 `ready` | 连接器为 `online` |
-| 内容类型 | `text` / `image` / `voice` / `file`，媒体只接受本地文件 | `text` / `image`（URL 或本地路径） |
+| 内容类型 | `text` / `image` / `voice` / `video` / `file` / `music`（图片/语音/视频/文件只接受本地路径；音乐卡片接受 URL，当前仅 macOS 支持） | `text` / `image`（URL 或本地路径） |
 | 典型失败 | 能力未就绪 `503`、发送失败 `502` | 连接器离线 `503`、凭证过期 `401` |
 
 ### 本地发送：`POST /api/v1/wechat/send`
@@ -106,6 +138,21 @@ curl -X POST http://127.0.0.1:6131/api/v1/wechat/send \
   -H "Authorization: Bearer $TRACEMEMO_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"to":"filehelper","type":"file","filePath":"/abs/path/report.pdf","fileName":"周报.pdf"}'
+
+# 发送可播放音乐卡片（macOS 4.1.15.55，appid 可选，默认不传则隐藏底栏）
+curl -X POST http://127.0.0.1:6131/api/v1/wechat/send \
+  -H "Authorization: Bearer $TRACEMEMO_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "to": "filehelper",
+    "type": "music",
+    "title": "客官不可以",
+    "des": "白允y/K.D",
+    "url": "https://music.163.com/song?id=2084706883",
+    "dataurl": "https://music.163.com/song/media/outer/url?id=2084706883.mp3",
+    "album_url": "https://p2.music.126.net/NK7AQOz_BbMgfrJJNZ0HCw==/109951168936260573.jpg",
+    "appid": "wxe6f1e2780ae2a481"
+  }'
 ```
 
 请求体：
@@ -113,12 +160,34 @@ curl -X POST http://127.0.0.1:6131/api/v1/wechat/send \
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `to` | 是 | 接收者：好友 wxid、群 id（以 `@chatroom` 结尾），或 `filehelper`（文件传输助手）。**不做昵称解析**，先调 `/api/v1/resolve?q=张三` 换 wxid |
-| `type` | 否 | `text`（默认）/ `image` / `voice` / `file` |
+| `type` | 否 | `text`（默认）/ `image` / `voice` / `video` / `file` / `music` |
 | `text` | `type=text` 时必填 | **最长 2000 字符**，超限返回 `400`，不会截断 |
-| `filePath` | `type=image\|voice\|file` 时必填 | 本机**绝对路径**，必须已存在。不接受 URL —— 需要发网络文件时先落盘 |
+| `filePath` | `type=image\|voice\|video\|file` 时必填 | 本机**绝对路径**，必须已存在。不接受 URL —— 需要发网络文件时先落盘。`video` 需为微信可识别的视频文件（mp4 / mov 等），上限 100 MB |
 | `fileName` | 否 | 仅 `type=file`：接收方看到的文件名。macOS 会透传；Windows 当前由 runtime 使用 `filePath` 的 basename，`fileName` 可能被忽略 |
+| `title` | `type=music` 时必填 | 歌曲名（最长 200 字符） |
+| `url` | `type=music` 时与 `dataurl` 二选一 | 歌曲分享页链接（`http://` 或 `https://`）；只传 `dataurl` 时会自动回落 |
+| `dataurl` | `type=music` 时与 `url` 二选一 | 音频流直链（别名 `stream_url`，微信播放器实际拉取播放的地址）；必须返回 `200 OK` 与 `audio/*` 响应头，不能是跳转 404 的 VIP 链接 |
+| `lowdataurl` | 否 | 仅 `type=music`：低码率音频直链；未传时自动回落为 `dataurl` |
+| `des` | 否 | 仅 `type=music`：歌手名或副标题（别名 `singer` / `artist`） |
+| `album_url` | 否 | 仅 `type=music`：专辑封面图片 URL（别名 `albumUrl` / `img` / `cover` / `thumb_url`） |
+| `lyric` | 否 | 仅 `type=music`：歌词文本 |
+| `appid` | 否 | 仅 `type=music`：微信开放平台已审核应用 AppID，用于显示卡片底栏来源图标与名称。**默认不传（隐藏底栏）**，由调用方按需传入 |
 | `isGroup` | 否 | 通常可省略；`to` 以 `@chatroom` 结尾时自动判为群 |
 | `idempotencyKey` | 否 | 幂等键。**重试时请原样带上**，避免 Agent 超时重发导致重复消息 |
+
+#### 音乐卡片 `appid` 参考值（按需传入，默认不传）
+
+微信客户端会忽略自定义的来源名称字段，仅根据 `appid` 向腾讯开放平台拉取官方名称与图标：
+
+| `appid` | 底栏展示名称 | 图标说明 |
+| --- | --- | --- |
+| 不传 | 隐藏底栏 | 无来源条 |
+| `wxe6f1e2780ae2a481` | 仅限长比我丑的人可见 | 手机端透底黑图标；macOS 4.x 衬黑底 |
+| `wx5fa4ebf320cf69f5` | 垃圾桶捡到的手机 | 手机端透底黑图标；macOS 4.x 衬黑底 |
+| `wx3858261cdede9ca0` | 喵喵机 | 彩色图标，双端显示一致 |
+| `wxbe109926790a6b4a` | 葫芦侠3楼 | 彩色图标，双端显示一致 |
+
+> 找歌并校验可播放音频直链时，可配合内置的 `wechat-music-finder` Skill（仓库路径 `docs/skill/wechat-music-finder/`，随安装包打包至 `skill/wechat-music-finder/`）。外部 Agent 可通过 `GET /api/v1/skill/wechat-music-finder`（带 Bearer Token）拉取 `SKILL.md` 与 `scripts/search_music.py` 全文；调用方应使用 `search_music.py --out <file>` 生成带 `idempotencyKey` 的 JSON 文件，再用 `--verify-payload <file>` 完成发前自检（核对 `to`、`url`/`dataurl` 歌曲 ID 一致性与实时可播性），最后用 `curl --data-binary @<file>` 单次提交，避免人工手抄出错或重复发送。
 
 发送前会先校验当前发送能力（等价于 `GET /api/v1/wechat-personal/send-capability`）：`ready=false` 时直接返回 `503`，不会进入投递；`capabilities[type]=false` 时返回 `503 SEND_NOT_READY`。
 
@@ -277,7 +346,7 @@ curl -G -H "$AUTH" "$BASE/groups/123%40chatroom/member-stats" \
 - `/api/v1/agent/send` 是受 Bearer Token 保护的开发者/测试发送入口，用于通过已经连接的机器人发送文字或本地图片；它不是任意群发能力，也不是实时消息订阅接口；
 - `/api/v1/scheduled-reports*` 会**写入**应用状态：创建、修改、删除、启停定时日报任务，以及立刻执行一次。加上 `/report` 和 `/agent/send`，这个 API 并非只读接口——拿到 Token 就能改配置、生成报告并发送微信消息，请按本机敏感凭据对待；
 - `POST /api/v1/scheduled-reports/{id}/run` 与定时触发共用同一条链路：读取群聊 → 生成报告 → 保存 Report History → 尝试发送；
-- 当前 API 没有对外暴露实时入站 webhook。微信消息由应用内部的 Agent Hub 和微信连接器接收、处理和回复。
+- `/api/v1/events/messages` 提供受 Token 保护的本机 SSE 事件流；它只转发 TraceMemo 已监听到的消息，不是公网 webhook，也不负责机器人回复。
 
 ## 时间查询
 

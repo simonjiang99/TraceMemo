@@ -4,6 +4,11 @@ import type {
   GroupReportExportRequest,
   GroupReportRenderSnapshotExportRequest
 } from '../shared/group-report'
+import type {
+  ReportEngineGenerateRequest,
+  ReportEngineProgressEvent,
+  ReportGenerationConfig
+} from '../shared/report-v2'
 import type { ReportTemplateOperationResult } from '../shared/report-template-package'
 import type { MessagesAroundResult } from '../shared/types'
 import type {
@@ -88,16 +93,27 @@ import type {
   MsgInsertSwitchesSnapshot
 } from '../shared/msg-insert-switch'
 import type { CacheClearScope, CacheSummary } from '../shared/cache'
+import type {
+  IndexStorageActionResult,
+  IndexStoragePrepareOutcome,
+  IndexStorageSelectDirectoryResult,
+  IndexStorageSummary
+} from '../shared/index-storage'
 import type { ExportRequest, ExportJobProgress } from '../shared/export'
 import type { ImageDecoderSelectionResult, ImageDecoderStatus } from '../shared/image-decryption'
 import type { ImageDebugInfoRequest, ImageDebugInfoResult } from '../shared/image-debug-info'
 import type {
+  AutoDownloadOriginalImageScope,
+  AutoDownloadOriginalImageStatus,
   DownloadOriginalImageRequest,
   DownloadOriginalImageResult,
   DownloadVideoRequest,
   DownloadVideoResult,
   ImageMessageXmlRequest,
-  ImageMessageXmlResult
+  ImageMessageXmlResult,
+  OriginalImageDownloadedEvent,
+  SetAutoDownloadOriginalImageResult,
+  VideoDownloadedEvent
 } from '../shared/image-message-xml'
 import type { AccountDiscoveryResult } from '../shared/database-key'
 import type {
@@ -193,6 +209,25 @@ const api = {
     ipcRenderer.invoke('cache:clear', scope),
   openKnowledgeDirectory: (): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('cache:openKnowledgeDirectory'),
+  // ---- 本地索引存储位置（Issue #86）----
+  getIndexStorageSummary: (): Promise<IndexStorageSummary> =>
+    ipcRenderer.invoke('index-storage:getSummary'),
+  chooseIndexStorageDirectory: (): Promise<IndexStorageSelectDirectoryResult> =>
+    ipcRenderer.invoke('index-storage:chooseDirectory'),
+  prepareIndexStorageMigration: (parentDirectory: string): Promise<IndexStoragePrepareOutcome> =>
+    ipcRenderer.invoke('index-storage:prepare', parentDirectory),
+  prepareIndexStorageRestoreDefault: (): Promise<IndexStoragePrepareOutcome> =>
+    ipcRenderer.invoke('index-storage:prepareRestoreDefault'),
+  discardIndexStoragePlan: (): Promise<IndexStorageActionResult> =>
+    ipcRenderer.invoke('index-storage:discard'),
+  restartForIndexStorageMigration: (): Promise<IndexStorageActionResult> =>
+    ipcRenderer.invoke('index-storage:restart'),
+  cleanupIndexStorageSource: (): Promise<IndexStorageActionResult> =>
+    ipcRenderer.invoke('index-storage:cleanupSource'),
+  rebindIndexStorage: (): Promise<IndexStorageActionResult> =>
+    ipcRenderer.invoke('index-storage:rebind'),
+  openIndexStorageDirectory: (): Promise<IndexStorageActionResult> =>
+    ipcRenderer.invoke('index-storage:openDirectory'),
   initDb: (key: string, accountRoot: string) => ipcRenderer.invoke('db:init', key, accountRoot),
   discoverAccounts: (inputPath: string): Promise<AccountDiscoveryResult> =>
     ipcRenderer.invoke('accounts:discover', inputPath),
@@ -607,6 +642,36 @@ const api = {
   downloadOriginalImage: (
     request: DownloadOriginalImageRequest
   ): Promise<DownloadOriginalImageResult> => ipcRenderer.invoke('image:downloadOriginal', request),
+  /** 查询自动下载原图开关状态与发送能力门禁。 */
+  getAutoDownloadOriginalImageStatus: (): Promise<AutoDownloadOriginalImageStatus> =>
+    ipcRenderer.invoke('image:getAutoDownloadOriginalStatus'),
+  /** 切换自动下载原图开关（开启时主进程强校验发送能力）。 */
+  setAutoDownloadOriginalImage: (enabled: boolean): Promise<SetAutoDownloadOriginalImageResult> =>
+    ipcRenderer.invoke('image:setAutoDownloadOriginal', enabled),
+  /** 切换自动下载视频开关（开启时主进程强校验发送能力）。 */
+  setAutoDownloadVideo: (enabled: boolean): Promise<SetAutoDownloadOriginalImageResult> =>
+    ipcRenderer.invoke('image:setAutoDownloadVideo', enabled),
+  /** 保存自动下载原图的群聊/联系人过滤范围。 */
+  setAutoDownloadOriginalImageScope: (
+    scope: AutoDownloadOriginalImageScope
+  ): Promise<SetAutoDownloadOriginalImageResult> =>
+    ipcRenderer.invoke('image:setAutoDownloadOriginalScope', scope),
+  /** 订阅后台自动下载原图完成事件，实时升级已渲染的图片气泡。 */
+  onOriginalImageDownloaded: (
+    callback: (event: OriginalImageDownloadedEvent) => void
+  ): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: OriginalImageDownloadedEvent) =>
+      callback(payload)
+    ipcRenderer.on('image:originalDownloaded', listener)
+    return () => ipcRenderer.removeListener('image:originalDownloaded', listener)
+  },
+  /** 订阅后台自动下载视频完成事件，实时更新已渲染的视频气泡。 */
+  onVideoDownloaded: (callback: (event: VideoDownloadedEvent) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: VideoDownloadedEvent) =>
+      callback(payload)
+    ipcRenderer.on('video:downloaded', listener)
+    return () => ipcRenderer.removeListener('video:downloaded', listener)
+  },
   /** 触发微信进程下载聊天视频并刷新本地视频索引。 */
   downloadVideo: (request: DownloadVideoRequest): Promise<DownloadVideoResult> =>
     ipcRenderer.invoke('video:download', request),
@@ -633,6 +698,41 @@ const api = {
   },
   exportGroupReport: (request: GroupReportExportRequest) =>
     ipcRenderer.invoke('report:export', request),
+  generateReportViaEngine: (request: ReportEngineGenerateRequest) =>
+    ipcRenderer.invoke('report:generateEngine', request),
+  cancelReportGeneration: (runId: string) => ipcRenderer.invoke('report:cancelEngine', runId),
+  exportReportV2: (payload: {
+    document: import('../shared/report-v2').ReportDocumentV2
+    themeId?: import('../shared/report-v2').ReportV2ThemeId
+    showRepoUrlInFooter?: boolean
+  }) => ipcRenderer.invoke('report:exportV2', payload),
+  switchGeneratedReportThemeV2: (payload: {
+    reportId: string
+    themeId: import('../shared/report-v2').ReportV2ThemeId
+    showRepoUrlInFooter?: boolean
+  }) => ipcRenderer.invoke('report:switchThemeV2', payload),
+  onReportGenerationProgress: (callback: (progress: ReportEngineProgressEvent) => void) => {
+    const listener = (_: Electron.IpcRendererEvent, progress: ReportEngineProgressEvent): void =>
+      callback(progress)
+    ipcRenderer.on('report:generationProgress', listener)
+    return () => ipcRenderer.removeListener('report:generationProgress', listener)
+  },
+  getReportConfigStore: () => ipcRenderer.invoke('report:getConfigStore'),
+  saveLastUsedReportConfig: (config: Partial<ReportGenerationConfig>) =>
+    ipcRenderer.invoke('report:saveLastUsedConfig', config),
+  saveReportPreset: (input: {
+    id?: string
+    name: string
+    description?: string
+    config: Partial<ReportGenerationConfig>
+  }) => ipcRenderer.invoke('report:savePreset', input),
+  deleteReportPreset: (presetId: string) => ipcRenderer.invoke('report:deletePreset', presetId),
+  setReportGroupBinding: (input: {
+    groupId: string
+    groupName?: string
+    presetId?: string | null
+    config?: Partial<ReportGenerationConfig> | null
+  }) => ipcRenderer.invoke('report:setGroupBinding', input),
   exportGroupReportSnapshot: (request: GroupReportRenderSnapshotExportRequest) =>
     ipcRenderer.invoke('report:exportSnapshot', request),
   listReportTemplates: () => ipcRenderer.invoke('report-template:list'),

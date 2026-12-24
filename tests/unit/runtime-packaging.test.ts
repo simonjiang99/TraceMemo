@@ -29,6 +29,7 @@ const { createBuilderConfig } = nodeRequire('../../scripts/build-macos-edition.c
   }) => {
     files: Array<string | { from?: string; to?: string }>
     extraResources: Array<{ from: string; to: string }>
+    asarUnpack: string[]
     dmg: { artifactName: string }
   }
 }
@@ -48,6 +49,7 @@ const {
   validateAsarRuntimeDependencies,
   validateFfmpegRuntime,
   validateKoffiRuntime,
+  validateOpusDecoderRuntime,
   validateReaderSkillRuntime,
   validateSherpaRuntime,
   validateSilkWasmRuntime,
@@ -63,6 +65,7 @@ const {
     edition?: string
   ) => string
   validateKoffiRuntime: (runtimeResources: string, platform: NodeJS.Platform, arch: string) => void
+  validateOpusDecoderRuntime: (runtimeResources: string) => void
   validateReaderSkillRuntime: (runtimeResources: string) => string
   validateSherpaRuntime: (runtimeResources: string, platform: NodeJS.Platform, arch: string) => void
   validateSilkWasmRuntime: (runtimeResources: string) => void
@@ -182,9 +185,41 @@ describe('production runtime packaging', () => {
     expect(validateReaderSkillRuntime(resources)).toBe(skillPath)
   })
 
-  it('keeps silk-wasm in electron-builder asarUnpack', () => {
-    const config = readFileSync(resolve(__dirname, '../../electron-builder.yml'), 'utf8')
-    expect(config).toContain('node_modules/silk-wasm/**')
+  it('keeps silk-wasm and opus-decoder in all electron-builder asarUnpack configs', () => {
+    const macConfig = readFileSync(resolve(__dirname, '../../electron-builder.yml'), 'utf8')
+    const winConfig = readFileSync(resolve(__dirname, '../../electron-builder.win.yml'), 'utf8')
+    const editionConfig = createBuilderConfig({
+      edition: 'public',
+      stageRoot: join(root, 'edition-stage'),
+      buildOutput: join(root, 'edition-out'),
+      outputRoot: join(root, 'edition-dist'),
+      appVersion: '2.7.1'
+    })
+
+    expect(macConfig).toContain('node_modules/silk-wasm/**')
+    expect(macConfig).toContain('node_modules/opus-decoder/**')
+    expect(winConfig).toContain('node_modules/opus-decoder/**')
+    expect(editionConfig.asarUnpack).toContain('node_modules/opus-decoder/**')
+  })
+
+  it('requires the complete unpacked opus-decoder runtime', () => {
+    const packagePath = join(
+      root,
+      'opus-resources',
+      'app.asar.unpacked',
+      'node_modules',
+      'opus-decoder'
+    )
+    mkdirSync(join(packagePath, 'src'), { recursive: true })
+    writeFileSync(join(packagePath, 'package.json'), '{}')
+    writeFileSync(join(packagePath, 'index.js'), 'export {}')
+    writeFileSync(join(packagePath, 'src', 'OpusDecoder.js'), 'export default function () {}')
+
+    expect(() => validateOpusDecoderRuntime(join(root, 'opus-resources'))).toThrow(
+      /EmscriptenWasm\.js/
+    )
+    writeFileSync(join(packagePath, 'src', 'EmscriptenWasm.js'), 'export default {}')
+    expect(() => validateOpusDecoderRuntime(join(root, 'opus-resources'))).not.toThrow()
   })
 
   it('uses a Windows x64-only resource set', () => {
@@ -325,18 +360,23 @@ describe('production runtime packaging', () => {
   })
 
   it('supports isolated macOS staging and output roots without changing defaults', () => {
-    expect(resolveEditionRoots('/repo', {})).toEqual({
-      stageRoot: '/repo/build/mac-staging',
-      outputRoot: '/repo/dist/mac'
+    // 用 path.resolve 生成期望值：resolveEditionRoots 内部就是 path.resolve，
+    // 而 '/repo' 这类 posix 绝对路径在 Windows 上会被重解释成当前盘符，硬编码会在 Windows 恒失败。
+    const projectRoot = resolve('/repo')
+    const candidateStage = resolve('/tmp/candidate/staging')
+    const candidateOutput = resolve('/tmp/candidate/output')
+    expect(resolveEditionRoots(projectRoot, {})).toEqual({
+      stageRoot: join(projectRoot, 'build', 'mac-staging'),
+      outputRoot: join(projectRoot, 'dist', 'mac')
     })
     expect(
-      resolveEditionRoots('/repo', {
-        TRACEMEMO_MAC_STAGE_ROOT: '/tmp/candidate/staging',
-        TRACEMEMO_MAC_OUTPUT_ROOT: '/tmp/candidate/output'
+      resolveEditionRoots(projectRoot, {
+        TRACEMEMO_MAC_STAGE_ROOT: candidateStage,
+        TRACEMEMO_MAC_OUTPUT_ROOT: candidateOutput
       })
     ).toEqual({
-      stageRoot: '/tmp/candidate/staging',
-      outputRoot: '/tmp/candidate/output'
+      stageRoot: candidateStage,
+      outputRoot: candidateOutput
     })
   })
 

@@ -1,6 +1,6 @@
 {
   "name": "tracememo",
-  "version": "2.7.1",
+  "version": "2.7.5",
   "packageManager": "pnpm@7.33.7",
   "description": "TraceMemo（迹忆）是一款本地优先、可追溯的 AI 微信知识与分析工作台。 原名 WechatExplorer，支持聊天记录搜索、知识库、微信群聊总结和 Agent 助手。",
   "keywords": [
@@ -112,6 +112,7 @@
     "jsonrepair": "^3.15.0",
     "koffi": "^3.1.0",
     "openai": "^6.10.0",
+    "opus-decoder": "^0.7.12",
     "parse5": "^8.0.0",
     "pinyin-pro": "^3.26.0",
     "qrcode": "^1.5.4",
